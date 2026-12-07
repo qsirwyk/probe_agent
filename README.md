@@ -1,6 +1,9 @@
 # probe-agent
 
-心枢 ERP「工具系统 - VPS 探针」的 agent。它是一个 Go 单二进制，装在 VPS 上，定时把本机状态 POST 到 erp_be。
+心枢 ERP「工具系统 - VPS 探针」的 agent 和实时中枢 hub，都是 Go 写的单二进制。
+
+- **agent**（仓库根目录）：装在每台 VPS 上，采集本机状态。erp 下发了 hub 地址时，通过 WebSocket 连 hub，每秒发一帧；没有 hub 或 hub 断开时，退回每 5 秒用 HTTP 直接上报 erp。
+- **hub**（`cmd/hub`）：跑在 vmrack 上，收 agent 的每秒采样推给浏览器，同时每 5 秒把汇总转交 erp 的上报接口。erp 的落库、流量统计和告警都不用改。
 
 - 只往外发请求，不监听任何端口，也不执行服务端下发的命令。
 - 运行身份是无登录的系统用户 `probe-agent`，采集只需要读 `/proc`，不用 root。
@@ -30,6 +33,30 @@ curl -fsSL https://raw.githubusercontent.com/qsirwyk/probe_agent/main/install.sh
 - 有新版就下载对应架构的二进制和 `.sig` 签名，用程序里内置的 ed25519 公钥验签。验签通过后原子替换自己并退出，由 systemd 拉起新版本。
 - 签名私钥只放在本仓库的 Actions secret `PROBE_SIGN_KEY` 里（vmrack 的 `~/.config/probe-agent/sign.key` 有一份备份）。上报的服务端拿不到私钥，就算被攻破，也推不了程序到 VPS 上。
 - 想关掉自动更新，在配置文件里写 `auto_update: false`。
+
+## 实时中枢（hub）
+
+```
+agent ──wss /probe/agent（X-Probe-Key），每秒 1 帧──▶ hub ──每秒 1 帧──▶ 浏览器（wss /probe/live?ticket=）
+                                                      └──每 5 秒汇总，带 agent 的 key──▶ erp /api/probe/v1/report
+```
+
+- hub 不连数据库，也不连 Redis，只依赖 erp 的两个 HTTP 接口：转交上报（`/api/probe/v1/report`），以及核销浏览器的一次性 ticket（`/api/probe/v1/live-ticket`）。
+- agent 的 key 由 erp 校验：hub 第一次转交时 erp 回 401，hub 就发 `error` 并以 4401 关闭连接。验证通过前，这台 agent 的数据不会推给任何浏览器。
+- 转交的汇总：CPU 和网速取这段时间的平均值，其他取最新值；延迟结果全部攒起来一起送，转交失败会放回去，下次再送。
+- erp 的上报响应原样转给 agent，作为 `{"type":"config","config":{...}}`。agent 据此更新延迟目标、间隔和 `hub_url`。`hub_url` 变成空，agent 就断开 hub、改回 HTTP。
+- agent 连接 hub 失败或断开后，退回 HTTP 上报，按 5 秒到 5 分钟指数退避重连。
+- 采集频率提高到每秒一次后，连接数和进程数要扫 `/proc`，所以每 5 秒才重算一次。
+
+部署（vmrack）：
+
+```bash
+docker build -f Dockerfile.hub --build-arg VERSION=$(git describe --tags) -t probe-hub .
+# 在 ~/dlnmp/docker-compose-online.yml 里的 probe-hub 服务：net_custom 网络，
+# 环境变量 ERP_DIAL=openresty:443（容器网络里直连 openresty，TLS 仍按 api.vxnote.com 校验）
+```
+
+openresty 的反代配置在 erp_be 的 `vhost/api.conf`，路径 `/probe/agent` 和 `/probe/live`。
 
 ## 常用命令
 
@@ -77,7 +104,7 @@ journalctl -u probe-agent -f       # 查看日志
 ## 开发与发布
 
 ```bash
-make test        # go vet + go test
+make test        # go vet + go test（含 hub）
 make dist        # 交叉编译 dist/probe-agent-linux-{amd64,arm64}
 ```
 

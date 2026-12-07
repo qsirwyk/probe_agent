@@ -62,6 +62,9 @@ type StaticInfo struct {
 type Collector struct {
 	lastRx, lastTx uint64
 	lastNetAt      time.Time
+	// 连接数和进程数要扫 /proc，每秒采样时 5 秒才重算一次
+	tcp, udp, procs int
+	countedAt       time.Time
 }
 
 // 不计入流量的虚拟网卡
@@ -121,9 +124,13 @@ func (c *Collector) Collect(ctx context.Context) Sample {
 		c.lastRx, c.lastTx, c.lastNetAt = s.NetRxTotal, s.NetTxTotal, now
 	}
 
-	s.TCP = countProcNet("tcp", "tcp6")
-	s.UDP = countProcNet("udp", "udp6")
-	s.Processes = countProcesses()
+	if time.Since(c.countedAt) >= 5*time.Second {
+		c.tcp = countProcNet("tcp", "tcp6")
+		c.udp = countProcNet("udp", "udp6")
+		c.procs = countProcesses()
+		c.countedAt = time.Now()
+	}
+	s.TCP, s.UDP, s.Processes = c.tcp, c.udp, c.procs
 	if up, err := host.UptimeWithContext(ctx); err == nil {
 		s.Uptime = up
 	}
