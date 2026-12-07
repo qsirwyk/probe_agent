@@ -33,10 +33,19 @@ func main() {
 	interval := flag.Int("interval", 0, "上报间隔秒（覆盖配置）")
 	once := flag.Bool("once", false, "采集一次并打印，不上报")
 	showVersion := flag.Bool("v", false, "显示版本")
+	checkOnly := flag.Bool("check-update", false, "查一下 GitHub 上的最新版本并退出")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println(version)
+		return
+	}
+	if *checkOnly {
+		latest, err := latestTag()
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("当前 %s，最新 %s，需要更新：%v\n", version, latest, newerVersion(latest, version))
 		return
 	}
 
@@ -74,7 +83,10 @@ func main() {
 		log.Fatal(err)
 	}
 
-	log.Printf("probe-agent %s 启动，上报到 %s，间隔 %ds", version, cfg.Server, cfg.Interval)
+	log.Printf("probe-agent %s 启动，上报到 %s，间隔 %ds，自动更新 %v", version, cfg.Server, cfg.Interval, cfg.autoUpdate())
+	if cfg.autoUpdate() {
+		go runUpdater()
+	}
 	run(ctx, cfg, collector)
 }
 

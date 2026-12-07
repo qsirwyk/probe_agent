@@ -17,7 +17,11 @@ jobs:
           go-version-file: go.mod
       - run: make test
       - run: make dist VERSION=${GITHUB_REF_NAME}
-      - run: cd dist && sha256sum probe-agent-linux-* > SHA256SUMS
+      - name: 签名（ed25519，私钥在 secret 里）
+        run: go run ./cmd/sign dist/probe-agent-linux-amd64 dist/probe-agent-linux-arm64
+        env:
+          PROBE_SIGN_KEY: ${{ secrets.PROBE_SIGN_KEY }}
+      - run: cd dist && sha256sum probe-agent-linux-amd64 probe-agent-linux-arm64 > SHA256SUMS
       - run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

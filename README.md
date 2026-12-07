@@ -8,27 +8,35 @@
 
 ## 安装
 
-1. 在 ERP 的「工具系统 → VPS 探针」里点「安装新服务器」，复制安装命令。所有服务器共用这一条，用的是注册 key（`pre_` 开头）：
+在 ERP 的「工具系统 → VPS 探针」里点「安装新服务器」，复制安装命令。所有服务器共用这一条，用的是注册 key（`pre_` 开头）：
 
-   ```bash
-   curl -fsSL https://api.vxnote.com/api/probe/install.sh | sudo bash -s -- pre_xxxxxxxx
-   ```
+```bash
+curl -fsSL https://raw.githubusercontent.com/qsirwyk/probe_agent/main/install.sh | sudo bash -s -- pre_xxxxxxxx
+```
 
-   脚本会先在面板里登记这台机器（按 machine-id 加网卡 MAC 识别，重装时沿用原来的记录），换到它专用的 key（`prb_` 开头）后写进配置。
+`install.sh` 做的事：
+1. 从 GitHub Release 下载最新的二进制，并用 `SHA256SUMS` 校验。
+2. 用注册 key 在服务端登记这台机器，换到这台专用的 key（`prb_` 开头）。按 machine-id 加网卡 MAC 识别机器，重装时沿用原来的记录。
+3. 把二进制装到 `/opt/probe-agent/`，写配置文件 `/etc/probe-agent.yaml`，注册 systemd 服务 `probe-agent`。
 
-   脚本做的事：
-   - 用 key 从 erp_be 下载对应架构的二进制，放到 `/usr/local/bin/probe-agent`
-   - 写配置文件 `/etc/probe-agent.yaml`
-   - 注册 systemd 服务 `probe-agent`
+其他参数：
+- 上报服务端默认是 `https://api.vxnote.com`，可以用 `--server URL` 换。
+- 升级：重新执行这条命令，不带 key 也行，会沿用已有配置。一般用不着，agent 会自动更新。
+- 卸载：把 key 换成 `uninstall`。
 
-2. 升级：重新执行同一条命令。
-3. 卸载：把 key 换成 `uninstall`。
+## 自动更新
+
+- agent 启动 1 分钟后检查一次，之后大约每 6 小时检查一次：读 `github.com/qsirwyk/probe_agent/releases/latest` 的跳转地址拿到最新 tag。这样不走 API，也没有频率限制。
+- 有新版就下载对应架构的二进制和 `.sig` 签名，用程序里内置的 ed25519 公钥验签。验签通过后原子替换自己并退出，由 systemd 拉起新版本。
+- 签名私钥只放在本仓库的 Actions secret `PROBE_SIGN_KEY` 里（vmrack 的 `~/.config/probe-agent/sign.key` 有一份备份）。上报的服务端拿不到私钥，就算被攻破，也推不了程序到 VPS 上。
+- 想关掉自动更新，在配置文件里写 `auto_update: false`。
 
 ## 常用命令
 
 ```bash
 probe-agent -once                  # 采集一次并打印 JSON，不上报
 probe-agent -v                     # 显示版本
+probe-agent -check-update          # 查 GitHub 上的最新版本
 probe-agent -c /etc/probe-agent.yaml
 probe-agent -server https://api.vxnote.com -key prb_xxx -interval 5
 journalctl -u probe-agent -f       # 查看日志
@@ -73,14 +81,4 @@ make test        # go vet + go test
 make dist        # 交叉编译 dist/probe-agent-linux-{amd64,arm64}
 ```
 
-发布流程：
-
-1. 打 tag `v*` 并推送，GitHub Actions 会自动编译，并把产物上传到 Release。
-2. 本仓库是私有的，VPS 不能匿名下载 Release，所以二进制由 erp_be 转发。发版后要把产物放到生产机的 `storage/app/probe_agent/`：
-
-   ```bash
-   gh release download vX.Y.Z -p 'probe-agent-linux-*' -D dist
-   scp dist/probe-agent-linux-* vmrack:<erp_be>/storage/app/probe_agent/
-   ```
-
-   也可以直接 `make dist`，把本地编译的产物 scp 上去。
+发布流程：打 tag `v*` 并推送，GitHub Actions 会编译、签名，再把二进制、`.sig` 和 `SHA256SUMS` 上传到 Release。之后新装的机器会下载新版，已经在跑的 agent 也会自动更新。

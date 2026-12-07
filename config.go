@@ -13,6 +13,12 @@ type Config struct {
 	Server   string `yaml:"server"`
 	Key      string `yaml:"key"`
 	Interval int    `yaml:"interval"`
+	// 自动更新（默认开）：从 GitHub Release 下载并验签后替换自己
+	AutoUpdate *bool `yaml:"auto_update"`
+}
+
+func (c Config) autoUpdate() bool {
+	return c.AutoUpdate == nil || *c.AutoUpdate
 }
 
 func loadConfig(path string) (Config, error) {

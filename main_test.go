@@ -112,3 +112,31 @@ func TestICMPLoopback(t *testing.T) {
 	}
 	t.Logf("ICMP 127.0.0.1 = %.3fms (privileged=%v)", ms, p.icmpPrivileged)
 }
+
+func TestNewerVersion(t *testing.T) {
+	cases := []struct {
+		latest, current string
+		want            bool
+	}{
+		{"v0.3.0", "v0.2.0", true},
+		{"v0.10.0", "v0.9.9", true},
+		{"v0.2.0", "v0.2.0", false},
+		{"v0.1.9", "v0.2.0", false},
+		{"v1.0.0", "dev", false},
+		{"garbage", "v0.1.0", false},
+	}
+	for _, c := range cases {
+		if got := newerVersion(c.latest, c.current); got != c.want {
+			t.Errorf("newerVersion(%q, %q) = %v, want %v", c.latest, c.current, got, c.want)
+		}
+	}
+}
+
+func TestVerifyRejectsTampered(t *testing.T) {
+	if err := verify([]byte("hello"), make([]byte, 64)); err == nil {
+		t.Fatal("伪造的签名应被拒绝")
+	}
+	if err := verify([]byte("hello"), []byte("short")); err == nil {
+		t.Fatal("长度不对的签名应被拒绝")
+	}
+}
