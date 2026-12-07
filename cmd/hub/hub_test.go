@@ -20,6 +20,7 @@ const goodTicket = "tttttttttttttttttttttttttttttttttttttttttttttttt"
 type fakeERP struct {
 	mu      sync.Mutex
 	reports []sample
+	ips     []string
 }
 
 func (f *fakeERP) handler() http.Handler {
@@ -33,6 +34,7 @@ func (f *fakeERP) handler() http.Handler {
 		json.NewDecoder(r.Body).Decode(&s)
 		f.mu.Lock()
 		f.reports = append(f.reports, s)
+		f.ips = append(f.ips, r.Header.Get("X-Probe-Agent-IP"))
 		f.mu.Unlock()
 		w.Write([]byte(`{"errcode":0,"message":"ok","data":{"server_id":7,"user_id":1,"interval":1,"need_static":false,"ping_targets":[],"hub_url":"wss://x/probe/agent"}}`))
 	})
@@ -70,7 +72,7 @@ func TestHubForwardsAndPushesLive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	agentConn, _, err := websocket.Dial(ctx, base+"/probe/agent", &websocket.DialOptions{HTTPHeader: http.Header{"X-Probe-Key": {goodKey}}})
+	agentConn, _, err := websocket.Dial(ctx, base+"/probe/agent", &websocket.DialOptions{HTTPHeader: http.Header{"X-Probe-Key": {goodKey}, "X-Real-IP": {"203.0.113.9"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +117,11 @@ func TestHubForwardsAndPushesLive(t *testing.T) {
 		t.Fatal("erp 没收到转交")
 	}
 	first := reports[0]
+	erp.mu.Lock()
+	if ip := erp.ips[0]; ip != "203.0.113.9" {
+		t.Errorf("转交上报应带 agent 来源 IP，得到 %q", ip)
+	}
+	erp.mu.Unlock()
 	if first.CPU < 10 || first.CPU > 30 || first.NetIn != 1000 {
 		t.Fatalf("汇总不对：cpu=%v net_in=%v", first.CPU, first.NetIn)
 	}

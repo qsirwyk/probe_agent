@@ -6,9 +6,11 @@ import (
 	"errors"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -112,6 +114,7 @@ type agent struct {
 	mu        sync.Mutex
 	serverID  int
 	userID    int
+	ip        string // agent 的来源 IP，转交上报时带给 erp（NAT 机器网卡上没有公网 IP，erp 靠它判断国家）
 	latest    sample
 	latestAt  time.Time
 	lastPings map[string]float64
@@ -139,7 +142,7 @@ func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(1 << 20)
 	ctx, cancel := context.WithCancel(r.Context())
-	a := &agent{hub: h, key: key, conn: conn, cancel: cancel, lastPings: map[string]float64{}}
+	a := &agent{hub: h, key: key, ip: clientIP(r), conn: conn, cancel: cancel, lastPings: map[string]float64{}}
 
 	// 同一个 key 只保留最新的连接
 	h.mu.Lock()
@@ -166,6 +169,18 @@ func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
 		log.Printf("agent #%d 断开：%v", serverID, err)
 	}
 	conn.CloseNow()
+}
+
+// clientIP openresty 传来的 X-Real-IP；直连时用 RemoteAddr
+func clientIP(r *http.Request) string {
+	if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ip != nil {
+		return ip.String()
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if ip := net.ParseIP(host); err == nil && ip != nil {
+		return ip.String()
+	}
+	return ""
 }
 
 // close 先发关闭帧再结束读循环（反过来的话读循环会抢先 CloseNow，对方收不到关闭码）
@@ -285,7 +300,7 @@ func (a *agent) forward(ctx context.Context) time.Duration {
 	if s == nil {
 		return -1
 	}
-	resp, err := a.hub.erp.report(ctx, a.key, s)
+	resp, err := a.hub.erp.report(ctx, a.key, a.ip, s)
 	var rejected *erpRejected
 	if errors.As(err, &rejected) {
 		// key 无效等：告诉 agent，断开（agent 会退回 HTTP 直连）

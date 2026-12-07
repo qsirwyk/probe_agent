@@ -101,8 +101,11 @@ func (c *erpClient) do(ctx context.Context, method, path string, header http.Hea
 }
 
 // report 带着 agent 的 key 转交上报；响应原样作为配置下发给 agent
-func (c *erpClient) report(ctx context.Context, key string, s *sample) (*reportResult, error) {
+func (c *erpClient) report(ctx context.Context, key, agentIP string, s *sample) (*reportResult, error) {
 	header := http.Header{"X-Probe-Key": {key}, "X-Probe-Via": {"hub"}}
+	if agentIP != "" {
+		header.Set("X-Probe-Agent-IP", agentIP)
+	}
 	env, err := c.do(ctx, http.MethodPost, "/api/probe/v1/report", header, s)
 	if err != nil {
 		return nil, err
