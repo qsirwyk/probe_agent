@@ -46,8 +46,6 @@ agent ──wss /probe/agent（X-Probe-Key），每秒 1 帧──▶ hub ──
 - 转交的汇总：CPU 和网速取这段时间的平均值，其他取最新值；延迟结果全部攒起来一起送，转交失败会放回去，下次再送。
 - erp 的上报响应原样转给 agent，作为 `{"type":"config","config":{...}}`。agent 据此更新延迟目标、间隔和 `hub_url`。`hub_url` 变成空，agent 就断开 hub、改回 HTTP。
 - agent 连接 hub 失败或断开后，退回 HTTP 上报，按 5 秒到 5 分钟指数退避重连。
-- **Tailscale 优先**：erp 同时下发 `hub_url`（公网 wss）和 `hub_tailnet_url`（tailnet 上的 `ws://100.x.x.x:8190/probe/agent`，WireGuard 本身已加密）。本机网卡上有 Tailscale 地址（`100.64.0.0/10`）时先连 tailnet 地址，5 秒内连不上再走公网；没装 Tailscale（或者是没有网卡的 userspace 模式）就直接走公网。每次重连都按这个顺序重新挑。
-- hub 在 tailnet 里是独立节点 `probe-hub`，由 vmrack 上的 Tailscale 边车容器 `probe-hub-ts` 提供（userspace 模式），hub 共用它的网络。
 - 采集频率提高到每秒一次后，连接数和进程数要扫 `/proc`，所以每 5 秒才重算一次。
 
 部署（vmrack）：

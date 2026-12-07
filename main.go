@@ -25,8 +25,6 @@ type agentConfig struct {
 	PingTargets []PingTarget `json:"ping_targets"`
 	// 实时中枢地址（wss://...），空表示只用 HTTP 上报
 	HubURL string `json:"hub_url"`
-	// hub 在 tailnet 里的地址（ws://100.x.x.x:8190/...）。本机装了 Tailscale 时优先用它，连不上再走 HubURL
-	HubTailnetURL string `json:"hub_tailnet_url"`
 }
 
 type reportResponse struct {
@@ -111,9 +109,9 @@ func run(ctx context.Context, cfg Config, collector *Collector) {
 
 	for {
 		// 有 hub 就走 WebSocket（每秒一帧），断开后按退避时间重连，期间用 HTTP
-		if urls := st.hubURLs(); len(urls) > 0 && time.Now().After(hubRetryAt) {
+		if url := st.hub(); url != "" && time.Now().After(hubRetryAt) {
 			started := time.Now()
-			err := connectHub(ctx, cfg, urls, collector, pinger, st)
+			err := runHub(ctx, cfg, url, collector, pinger, st)
 			if time.Since(started) > time.Minute {
 				hubBackoff = hubMinBackoff
 			} else if hubBackoff *= 2; hubBackoff > hubMaxBackoff {
@@ -160,7 +158,6 @@ type agentState struct {
 	needStatic bool
 	lastStatic time.Time
 	hubURL     string
-	tailnetURL string
 }
 
 func newAgentState(interval time.Duration) *agentState {
@@ -182,21 +179,6 @@ func (st *agentState) apply(c agentConfig, pinger *Pinger) {
 		}
 		st.hubURL = c.HubURL
 	}
-	st.tailnetURL = c.HubTailnetURL
-}
-
-// hubURLs 按优先级排好的 hub 地址：本机有 Tailscale 地址时 tailnet 在前，公网在后
-func (st *agentState) hubURLs() []string {
-	st.mu.Lock()
-	hub, tailnet := st.hubURL, st.tailnetURL
-	st.mu.Unlock()
-	if hub == "" {
-		return nil
-	}
-	if tailnet != "" && hasTailscaleAddr() {
-		return []string{tailnet, hub}
-	}
-	return []string{hub}
 }
 
 func (st *agentState) interval() time.Duration {
