@@ -196,3 +196,48 @@ func TestRunHub(t *testing.T) {
 		t.Fatalf("配置没生效：interval=%s hub=%q", st.interval(), st.hub())
 	}
 }
+
+// tailnet 地址连不上时改用公网地址
+func TestConnectHubFallsBack(t *testing.T) {
+	const key = "prb_dddddddddddddddddddddddddddddddddddddddd"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		conn.Read(r.Context())
+		conn.Write(r.Context(), websocket.MessageText, []byte(`{"type":"config","config":{"interval":5,"hub_url":""}}`))
+		conn.Read(r.Context())
+	}))
+	defer srv.Close()
+
+	// 一个肯定连不上的本地端口当作 tailnet 地址
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	dead := "ws://" + ln.Addr().String() + "/probe/agent"
+	ln.Close()
+
+	st := newAgentState(5 * time.Second)
+	collector := &Collector{}
+	collector.Collect(context.Background())
+	err := connectHub(context.Background(), Config{Key: key}, []string{dead, "ws" + strings.TrimPrefix(srv.URL, "http")}, collector, NewPinger(), st)
+	if err != errLeaveHub {
+		t.Fatalf("应改用第二个地址连上，最后因服务端关闭 hub 退出；实际 %v", err)
+	}
+}
+
+func TestHubURLsOrder(t *testing.T) {
+	st := newAgentState(5 * time.Second)
+	if st.hubURLs() != nil {
+		t.Fatal("没有 hub 时应为空")
+	}
+	st.apply(agentConfig{HubURL: "wss://pub", HubTailnetURL: "ws://100.1.2.3:8190"}, NewPinger())
+	urls := st.hubURLs()
+	if hasTailscaleAddr() {
+		if len(urls) != 2 || urls[0] != "ws://100.1.2.3:8190" {
+			t.Fatalf("有 Tailscale 时 tailnet 应在前：%v", urls)
+		}
+	} else if len(urls) != 1 || urls[0] != "wss://pub" {
+		t.Fatalf("没有 Tailscale 时只走公网：%v", urls)
+	}
+}
