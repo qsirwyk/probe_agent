@@ -20,7 +20,7 @@ func TestReportProtocol(t *testing.T) {
 		}
 		body, _ := io.ReadAll(r.Body)
 		json.Unmarshal(body, &got)
-		w.Write([]byte(`{"errcode":0,"message":"ok","data":{"interval":7,"need_static":false,"ping_targets":[{"id":3,"host":"1.1.1.1","port":443}]}}`))
+		w.Write([]byte(`{"errcode":0,"message":"ok","data":{"interval":7,"need_static":false,"ping_targets":[{"id":3,"type":"icmp","host":"1.1.1.1","port":0,"interval":10}]}}`))
 	}))
 	defer srv.Close()
 
@@ -30,7 +30,7 @@ func TestReportProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.Data.Interval != 7 || len(resp.Data.PingTargets) != 1 || resp.Data.PingTargets[0].ID != 3 {
+	if resp.Data.Interval != 7 || len(resp.Data.PingTargets) != 1 || resp.Data.PingTargets[0].ID != 3 || resp.Data.PingTargets[0].Type != "icmp" || resp.Data.PingTargets[0].Interval != 10 {
 		t.Fatalf("响应解析不对: %+v", resp.Data)
 	}
 	for _, k := range []string{"cpu", "mem_total", "net_rx_total", "disk_total", "load"} {
@@ -65,4 +65,50 @@ func TestTcping(t *testing.T) {
 	if ms := tcping("127.0.0.1", 1, 500*time.Millisecond); ms != -1 {
 		t.Fatalf("关闭的端口应返回 -1，得到 %v", ms)
 	}
+}
+
+func TestPingerCollectsPerInterval(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	p := NewPinger()
+	p.SetTargets([]PingTarget{
+		{ID: 1, Type: "tcp", Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port, Interval: 1},
+		{ID: 2, Type: "tcp", Host: "127.0.0.1", Port: 1, Interval: 1},
+	})
+	time.Sleep(2500 * time.Millisecond)
+	got := p.Take()
+	if len(got["1"]) < 2 || got["1"][0] < 0 {
+		t.Fatalf("目标 1 应至少测到 2 次且成功: %v", got["1"])
+	}
+	if len(got["2"]) < 2 || got["2"][0] != -1 {
+		t.Fatalf("目标 2（关闭的端口）应记为 -1: %v", got["2"])
+	}
+	if again := p.Take(); len(again["1"]) > 1 {
+		t.Fatalf("Take 之后应清空: %v", again)
+	}
+	p.SetTargets(nil)
+	if len(p.running) != 0 {
+		t.Fatalf("目标清空后应停止所有任务")
+	}
+}
+
+func TestICMPLoopback(t *testing.T) {
+	p := NewPinger()
+	ms := p.icmp("127.0.0.1")
+	if ms < 0 {
+		t.Skip("当前环境没有 ICMP 权限（需要 CAP_NET_RAW 或 ping_group_range），跳过")
+	}
+	t.Logf("ICMP 127.0.0.1 = %.3fms (privileged=%v)", ms, p.icmpPrivileged)
 }

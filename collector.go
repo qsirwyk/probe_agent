@@ -19,24 +19,24 @@ import (
 
 // Sample 一次上报的动态数据
 type Sample struct {
-	CPU        float64            `json:"cpu"`
-	Load       []float64          `json:"load"`
-	MemTotal   uint64             `json:"mem_total"`
-	MemUsed    uint64             `json:"mem_used"`
-	SwapTotal  uint64             `json:"swap_total"`
-	SwapUsed   uint64             `json:"swap_used"`
-	DiskTotal  uint64             `json:"disk_total"`
-	DiskUsed   uint64             `json:"disk_used"`
-	NetRxTotal uint64             `json:"net_rx_total"`
-	NetTxTotal uint64             `json:"net_tx_total"`
-	NetIn      uint64             `json:"net_in"`
-	NetOut     uint64             `json:"net_out"`
-	TCP        int                `json:"tcp"`
-	UDP        int                `json:"udp"`
-	Processes  int                `json:"processes"`
-	Uptime     uint64             `json:"uptime"`
-	Pings      map[string]float64 `json:"pings,omitempty"`
-	Static     *StaticInfo        `json:"static,omitempty"`
+	CPU        float64              `json:"cpu"`
+	Load       []float64            `json:"load"`
+	MemTotal   uint64               `json:"mem_total"`
+	MemUsed    uint64               `json:"mem_used"`
+	SwapTotal  uint64               `json:"swap_total"`
+	SwapUsed   uint64               `json:"swap_used"`
+	DiskTotal  uint64               `json:"disk_total"`
+	DiskUsed   uint64               `json:"disk_used"`
+	NetRxTotal uint64               `json:"net_rx_total"`
+	NetTxTotal uint64               `json:"net_tx_total"`
+	NetIn      uint64               `json:"net_in"`
+	NetOut     uint64               `json:"net_out"`
+	TCP        int                  `json:"tcp"`
+	UDP        int                  `json:"udp"`
+	Processes  int                  `json:"processes"`
+	Uptime     uint64               `json:"uptime"`
+	Pings      map[string][]float64 `json:"pings,omitempty"`
+	Static     *StaticInfo          `json:"static,omitempty"`
 }
 
 // StaticInfo 不常变化的信息，启动时和每 10 分钟带一次

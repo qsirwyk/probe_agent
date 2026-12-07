@@ -80,8 +80,7 @@ func main() {
 
 func run(ctx context.Context, cfg Config, collector *Collector) {
 	client := &http.Client{Timeout: 10 * time.Second}
-	pinger := &Pinger{}
-	go pinger.Run(30 * time.Second)
+	pinger := NewPinger()
 
 	collector.Collect(ctx) // 先采一次作为 CPU、网速的基准
 	interval := time.Duration(cfg.Interval) * time.Second
