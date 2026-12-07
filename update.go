@@ -25,14 +25,45 @@ const (
 	signPubKeyB64 = "H1MfPMNVU4AsckFL9YSkD4AZbn2YuxiFhXkOAynU+oE="
 )
 
-// runUpdater 启动 1 分钟后检查一次，之后每 6 小时左右检查一次；发现新版本替换自己后退出，由 systemd 拉起新版本
+// updateNow 服务端说有新版本时触发一次检查（发版通知 → erp → 上报响应里的 latest_version）
+var updateNow = make(chan struct{}, 1)
+
+// requestUpdate 非阻塞地触发一次检查；已经有一个在排队就忽略
+func requestUpdate() {
+	select {
+	case updateNow <- struct{}{}:
+	default:
+	}
+}
+
+const (
+	// 兜底：发版通知万一没送到，也会在这个间隔内更新
+	updateFallbackEvery = 24 * time.Hour
+	// 两次检查至少间隔这么久，免得服务端反复提示时一直去 GitHub
+	updateMinGap = 5 * time.Minute
+)
+
+// runUpdater 启动 1 分钟后检查一次；之后收到服务端的新版本提示就立刻检查，另外每 24 小时兜底检查一次。
+// 发现新版本替换自己后退出，由 systemd 拉起新版本
 func runUpdater() {
 	if version == "dev" {
 		log.Printf("开发版本，不自动更新")
 		return
 	}
-	time.Sleep(time.Minute)
+	timer := time.NewTimer(time.Minute)
+	var lastCheck time.Time
 	for {
+		select {
+		case <-timer.C:
+		case <-updateNow:
+			if wait := updateMinGap - time.Since(lastCheck); wait > 0 {
+				// 刚查过：等到间隔够了再查（期间的提示合并成这一次）
+				timer.Reset(wait)
+				continue
+			}
+			log.Printf("服务端提示有新版本，立即检查更新")
+		}
+		lastCheck = time.Now()
 		updated, err := checkUpdate()
 		if err != nil {
 			log.Printf("检查更新失败：%v", err)
@@ -41,7 +72,7 @@ func runUpdater() {
 			log.Printf("已更新，退出以加载新版本")
 			os.Exit(0)
 		}
-		time.Sleep(6*time.Hour + time.Duration(rand.Intn(60))*time.Minute)
+		timer.Reset(updateFallbackEvery + time.Duration(rand.Intn(60))*time.Minute)
 	}
 }
 

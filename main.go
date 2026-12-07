@@ -25,6 +25,8 @@ type agentConfig struct {
 	PingTargets []PingTarget `json:"ping_targets"`
 	// 实时中枢地址（wss://...），空表示只用 HTTP 上报
 	HubURL string `json:"hub_url"`
+	// 最新发布的版本（发版时 GitHub Actions 通知 erp）；比自己新就立刻自己去 GitHub 检查更新
+	LatestVersion string `json:"latest_version"`
 }
 
 type reportResponse struct {
@@ -165,6 +167,9 @@ func newAgentState(interval time.Duration) *agentState {
 }
 
 func (st *agentState) apply(c agentConfig, pinger *Pinger) {
+	if newerVersion(c.LatestVersion, version) {
+		requestUpdate()
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.needStatic = c.NeedStatic

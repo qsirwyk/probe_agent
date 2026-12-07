@@ -196,3 +196,32 @@ func TestRunHub(t *testing.T) {
 		t.Fatalf("配置没生效：interval=%s hub=%q", st.interval(), st.hub())
 	}
 }
+
+// 服务端下发的 latest_version 比自己新时触发一次更新检查，不新不触发
+func TestApplyTriggersUpdate(t *testing.T) {
+	old := version
+	version = "v0.4.0"
+	defer func() { version = old }()
+	drain := func() bool {
+		select {
+		case <-updateNow:
+			return true
+		default:
+			return false
+		}
+	}
+	drain()
+	st := newAgentState(5 * time.Second)
+	st.apply(agentConfig{LatestVersion: "v0.4.0"}, NewPinger())
+	if drain() {
+		t.Fatal("版本相同不应触发")
+	}
+	st.apply(agentConfig{LatestVersion: "v0.5.0"}, NewPinger())
+	st.apply(agentConfig{LatestVersion: "v0.5.0"}, NewPinger())
+	if !drain() {
+		t.Fatal("有新版本应触发")
+	}
+	if drain() {
+		t.Fatal("重复提示应合并成一次")
+	}
+}

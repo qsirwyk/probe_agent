@@ -25,3 +25,14 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+      # 通知 erp 有新版本：erp 随上报响应告诉 agent，agent 立刻自己从 GitHub 下载并验签更新。
+      # 通知失败不影响发版，agent 每 24 小时也会自己检查一次
+      - name: 通知 erp 推送更新
+        run: |
+          if [ -z "$HOOK_SECRET" ]; then echo "没配置 PROBE_RELEASE_HOOK_SECRET，跳过"; exit 0; fi
+          curl -sS -m 30 --retry 3 --retry-delay 10 -X POST \
+            -H "X-Release-Secret: $HOOK_SECRET" -H 'Content-Type: application/json' -H 'Accept: application/json' \
+            -d "{\"version\":\"$GITHUB_REF_NAME\"}" https://api.vxnote.com/api/probe/v1/release-hook \
+            || echo "通知失败（agent 会在 24 小时内自己检查更新）"
+        env:
+          HOOK_SECRET: ${{ secrets.PROBE_RELEASE_HOOK_SECRET }}

@@ -29,7 +29,9 @@ curl -fsSL https://raw.githubusercontent.com/qsirwyk/probe_agent/main/install.sh
 
 ## 自动更新
 
-- agent 启动 1 分钟后检查一次，之后大约每 6 小时检查一次：读 `github.com/qsirwyk/probe_agent/releases/latest` 的跳转地址拿到最新 tag。这样不走 API，也没有频率限制。
+- **发版即更新**：Actions 发完 Release 后，带密钥调 erp 的 `/api/probe/v1/release-hook` 通知新版本号。erp 把版本号放进上报响应的 `latest_version`（连着 hub 的 agent 由 hub 转来，一样能收到），agent 看到比自己新，就立刻自己去 GitHub 检查更新。一般发版后几秒钟到一两分钟内，所有机器都会更新，不需要任何定时轮询。
+- erp 只负责提醒，下载哪个版本由 agent 自己读 `github.com/qsirwyk/probe_agent/releases/latest` 的跳转地址决定，而且必须验签通过。所以通知密钥（Actions secret `PROBE_RELEASE_HOOK_SECRET`，erp 的 `.env` 里也有一份）就算泄露，也只能让 agent 多查几次。两次检查至少间隔 5 分钟。
+- 兜底：agent 启动 1 分钟后检查一次，之后每 24 小时检查一次，以防发版通知没送到。
 - 有新版就下载对应架构的二进制和 `.sig` 签名，用程序里内置的 ed25519 公钥验签。验签通过后原子替换自己并退出，由 systemd 拉起新版本。
 - 签名私钥只放在本仓库的 Actions secret `PROBE_SIGN_KEY` 里（vmrack 的 `~/.config/probe-agent/sign.key` 有一份备份）。上报的服务端拿不到私钥，就算被攻破，也推不了程序到 VPS 上。
 - 想关掉自动更新，在配置文件里写 `auto_update: false`。
