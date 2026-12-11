@@ -3,7 +3,6 @@ module github.com/qsirwyk/probe_agent
 go 1.26.0
 
 require (
-	github.com/coder/websocket v1.8.15
 	github.com/prometheus-community/pro-bing v0.9.1
 	github.com/shirou/gopsutil/v4 v4.26.11
 	gopkg.in/yaml.v3 v3.0.1
