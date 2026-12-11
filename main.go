@@ -1,4 +1,5 @@
 // probe-agent：VPS 探针 agent。默认定时把本机状态 POST 到心枢 ERP（/api/probe/v1/report）；
+// erp 下发了 hub_url 时改为连 probe-hub 的 WebSocket，每秒发一帧，hub 断开就退回 HTTP。
 package main
 
 import (
@@ -17,11 +18,13 @@ import (
 
 var version = "dev"
 
-// agentConfig 服务端下发的配置（上报接口的响应）
+// agentConfig 服务端下发的配置：HTTP 上报的响应，或 hub 转来的同样内容
 type agentConfig struct {
 	Interval    int          `json:"interval"`
 	NeedStatic  bool         `json:"need_static"`
 	PingTargets []PingTarget `json:"ping_targets"`
+	// 实时中枢地址（wss://...），空表示只用 HTTP 上报
+	HubURL string `json:"hub_url"`
 	// 最新发布的版本（发版时 GitHub Actions 通知 erp）；比自己新就立刻自己去 GitHub 检查更新
 	LatestVersion string `json:"latest_version"`
 }
@@ -103,8 +106,25 @@ func run(ctx context.Context, cfg Config, collector *Collector) {
 
 	collector.Collect(ctx) // 先采一次作为 CPU、网速的基准
 	failures := 0
+	hubBackoff := hubMinBackoff
+	var hubRetryAt time.Time
 
 	for {
+		// 有 hub 就走 WebSocket（每秒一帧），断开后按退避时间重连，期间用 HTTP
+		if url := st.hub(); url != "" && time.Now().After(hubRetryAt) {
+			started := time.Now()
+			err := runHub(ctx, cfg, url, collector, pinger, st)
+			if time.Since(started) > time.Minute {
+				hubBackoff = hubMinBackoff
+			} else if hubBackoff *= 2; hubBackoff > hubMaxBackoff {
+				hubBackoff = hubMaxBackoff
+			}
+			hubRetryAt = time.Now().Add(hubBackoff)
+			if st.hub() != "" {
+				log.Printf("hub 连接断开（%v），先用 HTTP 上报，%s 后重连", err, hubBackoff)
+			}
+		}
+
 		time.Sleep(st.interval())
 		s := collector.Collect(ctx)
 		s.Pings = pinger.Take()
@@ -133,12 +153,13 @@ func run(ctx context.Context, cfg Config, collector *Collector) {
 	}
 }
 
-// agentState 服务端下发的、运行中会变的状态
+// agentState HTTP 和 hub 两种模式共用的状态
 type agentState struct {
 	mu         sync.Mutex
 	every      time.Duration
 	needStatic bool
 	lastStatic time.Time
+	hubURL     string
 }
 
 func newAgentState(interval time.Duration) *agentState {
@@ -157,12 +178,24 @@ func (st *agentState) apply(c agentConfig, pinger *Pinger) {
 		st.every = time.Duration(c.Interval) * time.Second
 		log.Printf("上报间隔改为 %ds", c.Interval)
 	}
+	if c.HubURL != st.hubURL {
+		if c.HubURL != "" {
+			log.Printf("服务端启用了实时中枢：%s", c.HubURL)
+		}
+		st.hubURL = c.HubURL
+	}
 }
 
 func (st *agentState) interval() time.Duration {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return st.every
+}
+
+func (st *agentState) hub() string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.hubURL
 }
 
 // wantStatic 这次要不要带静态信息：服务端要（但 30 秒内刚送过就先不重复采）或者每 10 分钟一次

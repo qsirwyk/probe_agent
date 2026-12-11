@@ -7,8 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 func TestReportProtocol(t *testing.T) {
@@ -138,6 +141,59 @@ func TestVerifyRejectsTampered(t *testing.T) {
 	}
 	if err := verify([]byte("hello"), []byte("short")); err == nil {
 		t.Fatal("长度不对的签名应被拒绝")
+	}
+}
+
+// agent 的 hub 模式：带 key 连上、每秒发采样、收到配置后生效，服务端关掉 hub 时退出
+func TestRunHub(t *testing.T) {
+	const key = "prb_cccccccccccccccccccccccccccccccccccccccc"
+	got := make(chan Sample, 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Probe-Key") != key {
+			http.Error(w, "bad key", http.StatusUnauthorized)
+			return
+		}
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		ctx := r.Context()
+		for i := 0; i < 2; i++ {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var msg hubMessage
+			json.Unmarshal(data, &msg)
+			got <- *msg.Sample
+		}
+		conn.Write(ctx, websocket.MessageText, []byte(`{"type":"config","config":{"interval":7,"need_static":false,"ping_targets":[],"hub_url":""}}`))
+		conn.Read(ctx)
+	}))
+	defer srv.Close()
+
+	st := newAgentState(5 * time.Second)
+	st.hubURL = "ws" + strings.TrimPrefix(srv.URL, "http")
+	collector := &Collector{}
+	collector.Collect(context.Background())
+	start := time.Now()
+	err := runHub(context.Background(), Config{Key: key}, st.hubURL, collector, NewPinger(), st)
+	if err != errLeaveHub {
+		t.Fatalf("应因服务端关闭 hub 而退出，实际 %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("应收到 2 帧，实际 %d", len(got))
+	}
+	first := <-got
+	if first.MemTotal == 0 || first.Static == nil {
+		t.Fatalf("第一帧应带采样和静态信息：%+v", first)
+	}
+	if elapsed := time.Since(start); elapsed < 1500*time.Millisecond {
+		t.Fatalf("两帧应间隔约 1 秒，实际总共 %s", elapsed)
+	}
+	if st.interval() != 7*time.Second || st.hub() != "" {
+		t.Fatalf("配置没生效：interval=%s hub=%q", st.interval(), st.hub())
 	}
 }
 

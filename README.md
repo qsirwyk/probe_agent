@@ -1,9 +1,9 @@
 # probe-agent
 
-心枢 ERP「工具系统 - VPS 探针」的 agent，Go 写的单二进制。
+心枢 ERP「工具系统 - VPS 探针」的 agent 和实时中枢 hub，都是 Go 写的单二进制。
 
-- 装在每台 VPS 上，采集本机状态，按 erp 下发的间隔（目前 60 秒）用 HTTP 直接上报 erp。
-- 以前有个实时中枢 hub（`cmd/hub`，每秒推送），2026-12-11 为了省流量删掉了，v0.6.0 起 agent 也不再带 hub 客户端。
+- **agent**（仓库根目录）：装在每台 VPS 上，采集本机状态。erp 下发了 hub 地址时，通过 WebSocket 连 hub，每秒发一帧；没有 hub 或 hub 断开时，退回每 5 秒用 HTTP 直接上报 erp。
+- **hub**（`cmd/hub`）：跑在 vmrack 上，收 agent 的每秒采样推给浏览器，同时每 5 秒把汇总转交 erp 的上报接口。erp 的落库、流量统计和告警都不用改。
 
 - 只往外发请求，不监听任何端口，也不执行服务端下发的命令。
 - 运行身份是无登录的系统用户 `probe-agent`，采集只需要读 `/proc`，不用 root。
@@ -29,12 +29,36 @@ curl -fsSL https://raw.githubusercontent.com/qsirwyk/probe_agent/main/install.sh
 
 ## 自动更新
 
-- **发版即更新**：Actions 发完 Release 后，带密钥调 erp 的 `/api/probe/v1/release-hook` 通知新版本号。erp 把版本号放进上报响应的 `latest_version`，agent 看到比自己新，就立刻自己去 GitHub 检查更新。一般发版后几秒钟到一两分钟内，所有机器都会更新，不需要任何定时轮询。
+- **发版即更新**：Actions 发完 Release 后，带密钥调 erp 的 `/api/probe/v1/release-hook` 通知新版本号。erp 把版本号放进上报响应的 `latest_version`（连着 hub 的 agent 由 hub 转来，一样能收到），agent 看到比自己新，就立刻自己去 GitHub 检查更新。一般发版后几秒钟到一两分钟内，所有机器都会更新，不需要任何定时轮询。
 - erp 只负责提醒，下载哪个版本由 agent 自己读 `github.com/qsirwyk/probe_agent/releases/latest` 的跳转地址决定，而且必须验签通过。所以通知密钥（Actions secret `PROBE_RELEASE_HOOK_SECRET`，erp 的 `.env` 里也有一份）就算泄露，也只能让 agent 多查几次。两次检查至少间隔 5 分钟。
 - 兜底：agent 启动 1 分钟后检查一次，之后每 24 小时检查一次，以防发版通知没送到。
 - 有新版就下载对应架构的二进制和 `.sig` 签名，用程序里内置的 ed25519 公钥验签。验签通过后原子替换自己并退出，由 systemd 拉起新版本。
 - 签名私钥只放在本仓库的 Actions secret `PROBE_SIGN_KEY` 里（vmrack 的 `~/.config/probe-agent/sign.key` 有一份备份）。上报的服务端拿不到私钥，就算被攻破，也推不了程序到 VPS 上。
 - 想关掉自动更新，在配置文件里写 `auto_update: false`。
+
+## 实时中枢（hub）
+
+```
+agent ──wss /probe/agent（X-Probe-Key），每秒 1 帧──▶ hub ──每秒 1 帧──▶ 浏览器（wss /probe/live?ticket=）
+                                                      └──每 5 秒汇总，带 agent 的 key──▶ erp /api/probe/v1/report
+```
+
+- hub 不连数据库，也不连 Redis，只依赖 erp 的两个 HTTP 接口：转交上报（`/api/probe/v1/report`），以及核销浏览器的一次性 ticket（`/api/probe/v1/live-ticket`）。
+- agent 的 key 由 erp 校验：hub 第一次转交时 erp 回 401，hub 就发 `error` 并以 4401 关闭连接。验证通过前，这台 agent 的数据不会推给任何浏览器。
+- 转交的汇总：CPU 和网速取这段时间的平均值，其他取最新值；延迟结果全部攒起来一起送，转交失败会放回去，下次再送。
+- erp 的上报响应原样转给 agent，作为 `{"type":"config","config":{...}}`。agent 据此更新延迟目标、间隔和 `hub_url`。`hub_url` 变成空，agent 就断开 hub、改回 HTTP。
+- agent 连接 hub 失败或断开后，退回 HTTP 上报，按 5 秒到 5 分钟指数退避重连。
+- 采集频率提高到每秒一次后，连接数和进程数要扫 `/proc`，所以每 5 秒才重算一次。
+
+部署（vmrack）：
+
+```bash
+docker build -f Dockerfile.hub --build-arg VERSION=$(git describe --tags) -t probe-hub .
+# 在 ~/dlnmp/docker-compose-online.yml 里的 probe-hub 服务：net_custom 网络，
+# 环境变量 ERP_DIAL=openresty:443（容器网络里直连 openresty，TLS 仍按 api.vxnote.com 校验）
+```
+
+openresty 的反代配置在 erp_be 的 `vhost/api.conf`，路径 `/probe/agent` 和 `/probe/live`。
 
 ## 常用命令
 
@@ -43,7 +67,7 @@ probe-agent -once                  # 采集一次并打印 JSON，不上报
 probe-agent -v                     # 显示版本
 probe-agent -check-update          # 查 GitHub 上的最新版本
 probe-agent -c /etc/probe-agent.yaml
-probe-agent -server https://api.vxnote.com -key prb_xxx -interval 60
+probe-agent -server https://api.vxnote.com -key prb_xxx -interval 5
 journalctl -u probe-agent -f       # 查看日志
 ```
 
@@ -66,7 +90,7 @@ journalctl -u probe-agent -f       # 查看日志
 | `pings` | `{目标id: [毫秒, ...]}`：自上次上报以来每次测试的结果，-1 表示丢包（超时或连不上） |
 | `static` | 静态信息（主机名、系统、内核、CPU 型号、公网 IP 等）。启动后、每 10 分钟、以及服务端要求时才带 |
 
-响应格式是 `{"errcode":0,"data":{"interval":60,"need_static":false,"ping_targets":[{"id":1,"type":"icmp","host":"x","port":0,"interval":10}]}}`。
+响应格式是 `{"errcode":0,"data":{"interval":5,"need_static":false,"ping_targets":[{"id":1,"type":"icmp","host":"x","port":0,"interval":10}]}}`。
 
 ## 延迟监测
 
@@ -82,7 +106,7 @@ journalctl -u probe-agent -f       # 查看日志
 ## 开发与发布
 
 ```bash
-make test        # go vet + go test
+make test        # go vet + go test（含 hub）
 make dist        # 交叉编译 dist/probe-agent-linux-{amd64,arm64}
 ```
 
