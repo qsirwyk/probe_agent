@@ -1,5 +1,5 @@
 // probe-agent：VPS 探针 agent。默认定时把本机状态 POST 到心枢 ERP（/api/probe/v1/report）；
-// erp 下发了 hub_url 时改为连 probe-hub 的 WebSocket，每秒发一帧，hub 断开就退回 HTTP。
+// erp 下发了 hub_url 时改为连 probe-hub 的 WebSocket（有人看面板时每秒一帧，没人看时按上报间隔一帧），hub 断开就退回 HTTP。
 package main
 
 import (
@@ -110,7 +110,7 @@ func run(ctx context.Context, cfg Config, collector *Collector) {
 	var hubRetryAt time.Time
 
 	for {
-		// 有 hub 就走 WebSocket（每秒一帧），断开后按退避时间重连，期间用 HTTP
+		// 有 hub 就走 WebSocket（按需发帧），断开后按退避时间重连，期间用 HTTP
 		if url := st.hub(); url != "" && time.Now().After(hubRetryAt) {
 			started := time.Now()
 			err := runHub(ctx, cfg, url, collector, pinger, st)

@@ -1,8 +1,9 @@
 // probe-hub：VPS 探针的实时中枢（跑在 vmrack 上）。
 //
-//   - agent 通过 WebSocket（/probe/agent，请求头 X-Probe-Key）每秒发一帧采样；
+//   - agent 通过 WebSocket（/probe/agent，请求头 X-Probe-Key）常连：没人看面板时每 60 秒一帧（兼做保活），
+//     有浏览器连着时 hub 通知它的 agent 每秒一帧，浏览器都断开 10 秒后再通知回到 60 秒；
 //   - 浏览器通过 WebSocket（/probe/live?ticket=，ticket 由 erp 发）每秒收一帧所有服务器的最新状态；
-//   - 每隔几秒把这段时间的采样汇总，带着 agent 的 key 转交 erp 的上报接口，落库、流量、告警都还是 erp 做。
+//   - 按上报间隔把这段时间的采样汇总，带着 agent 的 key 转交 erp 的上报接口，落库、流量、告警都还是 erp 做。
 //
 // 不连数据库也不连 Redis，只依赖 erp 的 HTTP 接口；hub 挂了 agent 会自动退回 HTTP 直接上报。
 //

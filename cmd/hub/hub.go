@@ -18,19 +18,24 @@ import (
 )
 
 const (
-	// agent 多久没发帧算掉线
-	agentReadTimeout = 20 * time.Second
+	// agent 多久没发帧算掉线（没人看面板时 agent 每 60 秒才发一帧）
+	agentReadTimeout = 150 * time.Second
 	// 最新采样超过这个时间就不再推给浏览器（面板退回用 erp 的数据）
 	liveFresh = 10 * time.Second
 	// 每个目标最多攒多少个延迟结果（转交失败时会累积）
 	maxPingsPerTarget = 600
 	// 连接上来后多久做第一次转交（顺便验证 key）
 	firstForwardDelay = 2 * time.Second
+	// 多久检查一次要不要转交：窗口里有新数据、并且离上次转交满「上报间隔 - forwardCheck」就转交。
+	// 没人看时 agent 每 60 秒一帧，收到后 5 秒内就转交，erp 的最后上报时间不会因为两边节奏错开而拖到 2 分钟
+	forwardCheck = 5 * time.Second
+	// 最后一个浏览器断开后，再等这么久才让 agent 回到慢速（刷新页面、切标签页不来回切换）
+	liveOffDelay = 10 * time.Second
 )
 
 var keyPattern = regexp.MustCompile(`^prb_[A-Za-z0-9]{40}$`)
 
-// sample agent 每秒发来的一帧，字段和 erp 上报接口一致
+// sample agent 发来的一帧（有人看面板时每秒一帧，没人看时每 60 秒一帧），字段和 erp 上报接口一致
 type sample struct {
 	CPU        float64              `json:"cpu"`
 	Load       []float64            `json:"load"`
@@ -58,6 +63,8 @@ type agentMessage struct {
 	Sample  *sample         `json:"sample,omitempty"`
 	Config  json.RawMessage `json:"config,omitempty"`
 	Message string          `json:"message,omitempty"`
+	// type=live：通知 agent 有没有人在看面板（true 每秒发帧，false 回到上报间隔）
+	Live bool `json:"live,omitempty"`
 }
 
 // live 推给浏览器的实时状态，字段和面板的 ProbeLive 一致
@@ -90,19 +97,87 @@ type window struct {
 	static       json.RawMessage
 }
 
-// Hub 收 agent 的每秒采样，推给浏览器；每隔几秒把一段时间的采样汇总，带着 agent 的 key 转交 erp 的上报接口
+// Hub 收 agent 的采样，推给浏览器；按上报间隔把一段时间的采样汇总，带着 agent 的 key 转交 erp 的上报接口。
+// 按需实时：某个用户有浏览器连着时，通知他的 agent 每秒发帧；都断开后通知回到慢速
 type Hub struct {
 	erp           *erpClient
 	maxAgents     int
 	forwardEvery  time.Duration
+	forwardCheck  time.Duration
+	liveOffDelay  time.Duration
 	originPattern []string
 
 	mu     sync.Mutex
 	agents map[string]*agent
+	// 每个用户连着的浏览器数；liveUsers 是已通知 agent 进入实时的用户（断开后延迟一会儿才移除）
+	viewers   map[int]int
+	liveUsers map[int]bool
 }
 
 func NewHub(erp *erpClient, origins []string) *Hub {
-	return &Hub{erp: erp, maxAgents: 200, forwardEvery: 5 * time.Second, originPattern: origins, agents: map[string]*agent{}}
+	return &Hub{
+		erp: erp, maxAgents: 200, forwardEvery: 60 * time.Second, forwardCheck: forwardCheck, liveOffDelay: liveOffDelay,
+		originPattern: origins, agents: map[string]*agent{}, viewers: map[int]int{}, liveUsers: map[int]bool{},
+	}
+}
+
+// addViewer 浏览器连上：这个用户第一个浏览器时通知他的 agent 进入实时
+func (h *Hub) addViewer(userID int) {
+	h.mu.Lock()
+	h.viewers[userID]++
+	turnOn := !h.liveUsers[userID]
+	h.liveUsers[userID] = true
+	h.mu.Unlock()
+	if turnOn {
+		h.notifyLive(userID, true)
+	}
+}
+
+// removeViewer 浏览器断开：最后一个断开后等 liveOffDelay，期间没有新连接再通知 agent 回到慢速
+func (h *Hub) removeViewer(userID int) {
+	h.mu.Lock()
+	h.viewers[userID]--
+	last := h.viewers[userID] <= 0
+	if last {
+		delete(h.viewers, userID)
+	}
+	h.mu.Unlock()
+	if !last {
+		return
+	}
+	time.AfterFunc(h.liveOffDelay, func() {
+		h.mu.Lock()
+		turnOff := h.viewers[userID] == 0 && h.liveUsers[userID]
+		if turnOff {
+			delete(h.liveUsers, userID)
+		}
+		h.mu.Unlock()
+		if turnOff {
+			h.notifyLive(userID, false)
+		}
+	})
+}
+
+func (h *Hub) isLive(userID int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.liveUsers[userID]
+}
+
+func (h *Hub) notifyLive(userID int, on bool) {
+	h.mu.Lock()
+	var targets []*agent
+	for _, a := range h.agents {
+		a.mu.Lock()
+		if a.userID == userID {
+			targets = append(targets, a)
+		}
+		a.mu.Unlock()
+	}
+	h.mu.Unlock()
+	for _, a := range targets {
+		a.sendLive(on)
+	}
 }
 
 type agent struct {
@@ -119,6 +194,12 @@ type agent struct {
 	latestAt  time.Time
 	lastPings map[string]float64
 	win       window
+	ctx       context.Context
+}
+
+// sendLive 通知 agent 进入/退出实时
+func (a *agent) sendLive(on bool) {
+	a.send(a.ctx, agentMessage{Type: "live", Live: on})
 }
 
 // ServeAgent agent 的长连接：/probe/agent，请求头 X-Probe-Key
@@ -142,7 +223,7 @@ func (h *Hub) ServeAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(1 << 20)
 	ctx, cancel := context.WithCancel(r.Context())
-	a := &agent{hub: h, key: key, ip: clientIP(r), conn: conn, cancel: cancel, lastPings: map[string]float64{}}
+	a := &agent{hub: h, key: key, ip: clientIP(r), conn: conn, cancel: cancel, ctx: ctx, lastPings: map[string]float64{}}
 
 	// 同一个 key 只保留最新的连接
 	h.mu.Lock()
@@ -277,12 +358,21 @@ func (a *agent) forwardLoop(ctx context.Context) {
 	timer := time.NewTimer(firstForwardDelay)
 	defer timer.Stop()
 	every := a.hub.forwardEvery
+	var last time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
 		}
+		timer.Reset(a.hub.forwardCheck)
+		if !last.IsZero() && time.Since(last) < every-a.hub.forwardCheck {
+			continue
+		}
+		if !a.hasData() {
+			continue
+		}
+		last = time.Now()
 		next := a.forward(ctx)
 		if next == 0 {
 			return
@@ -290,8 +380,13 @@ func (a *agent) forwardLoop(ctx context.Context) {
 		if next > 0 {
 			every = next
 		}
-		timer.Reset(every)
 	}
+}
+
+func (a *agent) hasData() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.win.n > 0
 }
 
 // forward 转交一次。返回值：-1 照旧，0 结束连接，>0 erp 下发的新间隔
@@ -320,10 +415,14 @@ func (a *agent) forward(ctx context.Context) time.Duration {
 	first := a.serverID == 0
 	a.serverID, a.userID = resp.ServerID, resp.UserID
 	a.mu.Unlock()
+	a.send(ctx, agentMessage{Type: "config", Config: resp.Raw})
 	if first {
 		log.Printf("agent #%d 已连接", resp.ServerID)
+		// 验证通过后才知道属于哪个用户：他正开着面板就立刻进入实时
+		if a.hub.isLive(resp.UserID) {
+			a.sendLive(true)
+		}
 	}
-	a.send(ctx, agentMessage{Type: "config", Config: resp.Raw})
 	if resp.Interval > 0 {
 		return time.Duration(resp.Interval) * time.Second
 	}
@@ -386,6 +485,8 @@ func (h *Hub) ServeLive(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow()
 	ctx := conn.CloseRead(r.Context()) // 浏览器不用发消息；断开时 ctx 结束
+	h.addViewer(userID)
+	defer h.removeViewer(userID)
 
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()

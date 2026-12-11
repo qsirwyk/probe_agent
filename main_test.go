@@ -144,10 +144,14 @@ func TestVerifyRejectsTampered(t *testing.T) {
 	}
 }
 
-// agent 的 hub 模式：带 key 连上、每秒发采样、收到配置后生效，服务端关掉 hub 时退出
+// agent 的 hub 模式：连上立刻发一帧；收到 live=true 立刻再发一帧并改为每秒一帧；收到配置后生效，服务端关掉 hub 时退出
 func TestRunHub(t *testing.T) {
 	const key = "prb_cccccccccccccccccccccccccccccccccccccccc"
-	got := make(chan Sample, 10)
+	type frame struct {
+		s  Sample
+		at time.Time
+	}
+	got := make(chan frame, 10)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Probe-Key") != key {
 			http.Error(w, "bad key", http.StatusUnauthorized)
@@ -159,14 +163,22 @@ func TestRunHub(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		ctx := r.Context()
-		for i := 0; i < 2; i++ {
+		read := func() bool {
 			_, data, err := conn.Read(ctx)
 			if err != nil {
-				return
+				return false
 			}
 			var msg hubMessage
 			json.Unmarshal(data, &msg)
-			got <- *msg.Sample
+			got <- frame{*msg.Sample, time.Now()}
+			return true
+		}
+		if !read() { // 连上立刻来的第一帧
+			return
+		}
+		conn.Write(ctx, websocket.MessageText, []byte(`{"type":"live","live":true}`))
+		if !read() || !read() { // 进入实时：立刻一帧，再过 1 秒一帧
+			return
 		}
 		conn.Write(ctx, websocket.MessageText, []byte(`{"type":"config","config":{"interval":7,"need_static":false,"ping_targets":[],"hub_url":""}}`))
 		conn.Read(ctx)
@@ -182,15 +194,21 @@ func TestRunHub(t *testing.T) {
 	if err != errLeaveHub {
 		t.Fatalf("应因服务端关闭 hub 而退出，实际 %v", err)
 	}
-	if len(got) != 2 {
-		t.Fatalf("应收到 2 帧，实际 %d", len(got))
+	if len(got) != 3 {
+		t.Fatalf("应收到 3 帧，实际 %d", len(got))
 	}
-	first := <-got
-	if first.MemTotal == 0 || first.Static == nil {
-		t.Fatalf("第一帧应带采样和静态信息：%+v", first)
+	f1, f2, f3 := <-got, <-got, <-got
+	if f1.s.MemTotal == 0 || f1.s.Static == nil {
+		t.Fatalf("第一帧应带采样和静态信息：%+v", f1.s)
 	}
-	if elapsed := time.Since(start); elapsed < 1500*time.Millisecond {
-		t.Fatalf("两帧应间隔约 1 秒，实际总共 %s", elapsed)
+	if d := f1.at.Sub(start); d > time.Second {
+		t.Fatalf("连上后应立刻发第一帧，实际 %s", d)
+	}
+	if d := f2.at.Sub(f1.at); d > 500*time.Millisecond {
+		t.Fatalf("收到 live=true 应立刻发一帧，实际隔了 %s", d)
+	}
+	if d := f3.at.Sub(f2.at); d < 700*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("实时模式应每秒一帧，实际隔了 %s", d)
 	}
 	if st.interval() != 7*time.Second || st.hub() != "" {
 		t.Fatalf("配置没生效：interval=%s hub=%q", st.interval(), st.hub())

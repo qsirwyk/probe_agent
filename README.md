@@ -2,8 +2,8 @@
 
 心枢 ERP「工具系统 - VPS 探针」的 agent 和实时中枢 hub，都是 Go 写的单二进制。
 
-- **agent**（仓库根目录）：装在每台 VPS 上，采集本机状态。erp 下发了 hub 地址时，通过 WebSocket 连 hub，每秒发一帧；没有 hub 或 hub 断开时，退回每 5 秒用 HTTP 直接上报 erp。
-- **hub**（`cmd/hub`）：跑在 vmrack 上，收 agent 的每秒采样推给浏览器，同时每 5 秒把汇总转交 erp 的上报接口。erp 的落库、流量统计和告警都不用改。
+- **agent**（仓库根目录）：装在每台 VPS 上，采集本机状态。erp 下发了 hub 地址时，和 hub 保持一条 WebSocket 长连接：**有人开着面板时每秒发一帧，没人看时每 60 秒一帧**（兼做保活，每台每月约 10 MB）。没有 hub 或 hub 断开时，退回每 60 秒用 HTTP 直接上报 erp。
+- **hub**（`cmd/hub`）：跑在 vmrack 上，按浏览器连接数通知 agent 进入/退出实时，把采样推给浏览器，同时按上报间隔（60 秒）把汇总转交 erp 的上报接口。erp 的落库、流量统计和告警都不用改。
 
 - 只往外发请求，不监听任何端口，也不执行服务端下发的命令。
 - 运行身份是无登录的系统用户 `probe-agent`，采集只需要读 `/proc`，不用 root。
@@ -39,16 +39,20 @@ curl -fsSL https://raw.githubusercontent.com/qsirwyk/probe_agent/main/install.sh
 ## 实时中枢（hub）
 
 ```
-agent ──wss /probe/agent（X-Probe-Key），每秒 1 帧──▶ hub ──每秒 1 帧──▶ 浏览器（wss /probe/live?ticket=）
-                                                      └──每 5 秒汇总，带 agent 的 key──▶ erp /api/probe/v1/report
+agent ──wss /probe/agent（X-Probe-Key）──▶ hub ──每秒 1 帧──▶ 浏览器（wss /probe/live?ticket=）
+       没人看：每 60 秒 1 帧                │
+       有人看：每秒 1 帧                    └──每 60 秒汇总，带 agent 的 key──▶ erp /api/probe/v1/report
 ```
 
+- **按需实时**：某个用户的第一个浏览器连上时，hub 给他所有 agent 发 `{"type":"live","live":true}`，agent 立刻发一帧并改为每秒一帧；最后一个浏览器断开 10 秒后（刷新页面、切标签页不来回切），发 `live:false`，agent 回到上报间隔。浏览器在看时 agent 才连上（或重连），验证通过后立刻收到 `live:true`。面板切到后台标签页时会断开浏览器连接。
+- **转交节奏**：hub 每 5 秒检查一次，窗口里有新数据、并且离上次转交满「上报间隔 - 5 秒」就转交。没人看时 agent 的那一帧 5 秒内就会转到 erp，不会因为两边节奏错开让 erp 的最后上报时间拖到 2 分钟。
 - hub 不连数据库，也不连 Redis，只依赖 erp 的两个 HTTP 接口：转交上报（`/api/probe/v1/report`），以及核销浏览器的一次性 ticket（`/api/probe/v1/live-ticket`）。
 - agent 的 key 由 erp 校验：hub 第一次转交时 erp 回 401，hub 就发 `error` 并以 4401 关闭连接。验证通过前，这台 agent 的数据不会推给任何浏览器。
 - 转交的汇总：CPU 和网速取这段时间的平均值，其他取最新值；延迟结果全部攒起来一起送，转交失败会放回去，下次再送。
 - erp 的上报响应原样转给 agent，作为 `{"type":"config","config":{...}}`。agent 据此更新延迟目标、间隔和 `hub_url`。`hub_url` 变成空，agent 就断开 hub、改回 HTTP。
 - agent 连接 hub 失败或断开后，退回 HTTP 上报，按 5 秒到 5 分钟指数退避重连。
-- 采集频率提高到每秒一次后，连接数和进程数要扫 `/proc`，所以每 5 秒才重算一次。
+- 超时：hub 150 秒收不到 agent 的帧算掉线；agent 在上报间隔的两倍加 30 秒内收不到 hub 的消息（每次转交后都会转来配置）算掉线。
+- 实时模式每秒采样，连接数和进程数要扫 `/proc`，所以每 5 秒才重算一次。
 
 部署（vmrack）：
 
