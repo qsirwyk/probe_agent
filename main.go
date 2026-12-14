@@ -88,6 +88,7 @@ func main() {
 	if *interval > 0 {
 		cfg.Interval = *interval
 	}
+	collector.Ifaces = cfg.NetIfaces
 	if err := cfg.validate(); err != nil {
 		log.Fatal(err)
 	}

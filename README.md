@@ -35,6 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/qsirwyk/probe_agent/main/install.sh
 - 有新版就下载对应架构的二进制和 `.sig` 签名，用程序里内置的 ed25519 公钥验签。验签通过后原子替换自己并退出，由 systemd 拉起新版本。
 - 签名私钥只放在本仓库的 Actions secret `PROBE_SIGN_KEY` 里（vmrack 的 `~/.config/probe-agent/sign.key` 有一份备份）。上报的服务端拿不到私钥，就算被攻破，也推不了程序到 VPS 上。
 - 想关掉自动更新，在配置文件里写 `auto_update: false`。
+- 流量默认只统计物理网卡（和 vnstat 看公网网卡的口径一致），想指定网卡在配置文件里写 `net_ifaces: [eth0]`。
 
 ## 实时中枢（hub）
 
@@ -86,7 +87,7 @@ journalctl -u probe-agent -f       # 查看日志
 | `mem_total` / `mem_used` | 内存，单位字节；已用 = 总量 − 可用 |
 | `swap_total` / `swap_used` | swap，单位字节 |
 | `disk_total` / `disk_used` | 所有物理分区合计，单位字节 |
-| `net_rx_total` / `net_tx_total` | 网卡开机以来的累计字节数，不算 lo、docker、veth 等虚拟网卡 |
+| `net_rx_total` / `net_tx_total` | 物理网卡开机以来的累计字节数；不算 lo、docker、veth 等虚拟网卡，也不算 tailscale0、wg0 等隧道网卡（它们的流量已经算在物理网卡上）。没有物理网卡时取默认路由所在网卡 |
 | `net_in` / `net_out` | 当前网速，单位 B/s |
 | `tcp` / `udp` | 连接数 |
 | `processes` | 进程数 |
@@ -105,7 +106,7 @@ journalctl -u probe-agent -f       # 查看日志
 - 服务端按分钟统计每个目标的平均延迟和丢包率（-1 的占比）。
 - 目标列表变了，agent 会自动启停对应的任务。
 
-流量统计由服务端完成：根据 `net_rx_total` / `net_tx_total` 两次上报的差值累计。如果计数变小，服务端认为机器重启过，这次增量就按当前计数算。
+流量统计由服务端完成：根据 `net_rx_total` / `net_tx_total` 两次上报的差值累计。如果计数变小：开机时长显示重启过，这次增量按当前计数算；没重启（网卡重建、换了统计网卡）就从当前计数重新起算；开机时长比上次还小的是迟到的旧上报，不记流量。
 
 ## 开发与发布
 

@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"log"
 	"net"
 	"os"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -60,6 +62,11 @@ type StaticInfo struct {
 
 // Collector 采集器：网速按两次采集的计数差算
 type Collector struct {
+	// 计入流量的网卡；空时自动选（见 trafficIfaces）
+	Ifaces []string
+	// 自动选出的网卡，打印一次日志用
+	pickedIfaces string
+
 	lastRx, lastTx uint64
 	lastNetAt      time.Time
 	// 连接数和进程数要扫 /proc，每秒采样时 5 秒才重算一次
@@ -106,8 +113,13 @@ func (c *Collector) Collect(ctx context.Context) Sample {
 	s.DiskTotal, s.DiskUsed = diskUsage(ctx)
 
 	if counters, err := psnet.IOCountersWithContext(ctx, true); err == nil {
+		names := make([]string, 0, len(counters))
 		for _, n := range counters {
-			if skipIface(n.Name) {
+			names = append(names, n.Name)
+		}
+		use := c.trafficIfaces(names)
+		for _, n := range counters {
+			if !use[n.Name] {
 				continue
 			}
 			s.NetRxTotal += n.BytesRecv
@@ -135,6 +147,89 @@ func (c *Collector) Collect(ctx context.Context) Sample {
 		s.Uptime = up
 	}
 	return s
+}
+
+// trafficIfaces 计入流量的网卡，口径和 vnstat 只看公网网卡一致：
+//  1. 配置了 net_ifaces 就只用这些
+//  2. 否则用物理网卡（/sys/class/net/<名>/device 存在）。tailscale0、wg0、tun0 这类隧道网卡
+//     的流量已经以加密包的形式算在物理网卡上，再加会重复计；而且隧道程序重启时网卡重建、
+//     计数归零，会让累计值往回掉
+//  3. 没有物理网卡（OpenVZ 的 venet0 等）时用默认路由所在的网卡
+//  4. 再不行退回老规则：排除虚拟网卡前缀
+func (c *Collector) trafficIfaces(names []string) map[string]bool {
+	use := map[string]bool{}
+	if len(c.Ifaces) > 0 {
+		for _, n := range c.Ifaces {
+			use[n] = true
+		}
+		return use
+	}
+	for _, n := range names {
+		if n != "lo" && isPhysicalIface(n) {
+			use[n] = true
+		}
+	}
+	if len(use) == 0 {
+		for _, n := range defaultRouteIfaces() {
+			use[n] = true
+		}
+	}
+	if len(use) == 0 {
+		for _, n := range names {
+			if !skipIface(n) && !isTunnelIface(n) {
+				use[n] = true
+			}
+		}
+	}
+	picked := make([]string, 0, len(use))
+	for n := range use {
+		picked = append(picked, n)
+	}
+	sort.Strings(picked)
+	if key := strings.Join(picked, ","); key != c.pickedIfaces {
+		log.Printf("流量统计网卡：%s", key)
+		c.pickedIfaces = key
+	}
+	return use
+}
+
+var sysClassNet = "/sys/class/net"
+
+func isPhysicalIface(name string) bool {
+	_, err := os.Stat(sysClassNet + "/" + name + "/device")
+	return err == nil
+}
+
+// 隧道网卡：流量已经算在承载它的物理网卡上
+var tunnelIfacePrefixes = []string{"tailscale", "wg", "tun", "zt", "ipsec", "gre", "sit", "ip6tnl", "utun", "nebula", "warp"}
+
+func isTunnelIface(name string) bool {
+	for _, p := range tunnelIfacePrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+var procNetRoute = "/proc/net/route"
+
+// /proc/net/route 里目标为 00000000 的路由所在网卡
+func defaultRouteIfaces() []string {
+	fh, err := os.Open(procNetRoute)
+	if err != nil {
+		return nil
+	}
+	defer fh.Close()
+	var out []string
+	sc := bufio.NewScanner(fh)
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) > 2 && f[1] == "00000000" && !isTunnelIface(f[0]) && !skipIface(f[0]) {
+			out = append(out, f[0])
+		}
+	}
+	return out
 }
 
 func diskUsage(ctx context.Context) (total, used uint64) {

@@ -15,6 +15,8 @@ type Config struct {
 	Interval int    `yaml:"interval"`
 	// 自动更新（默认开）：从 GitHub Release 下载并验签后替换自己
 	AutoUpdate *bool `yaml:"auto_update"`
+	// 计入流量的网卡，如 [eth0]；不填自动选物理网卡
+	NetIfaces []string `yaml:"net_ifaces"`
 }
 
 func (c Config) autoUpdate() bool {
